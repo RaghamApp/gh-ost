@@ -136,6 +136,7 @@ func (this *Applier) prepareQueries() (err error) {
 		this.migrationContext.GetGhostTableName(),
 		this.migrationContext.OriginalTableColumns,
 		&this.migrationContext.UniqueKey.Columns,
+		this.migrationContext.UniqueKeyFn,
 	); err != nil {
 		return err
 	}
@@ -155,6 +156,7 @@ func (this *Applier) prepareQueries() (err error) {
 		this.migrationContext.SharedColumns,
 		this.migrationContext.MappedSharedColumns,
 		&this.migrationContext.UniqueKey.Columns,
+		this.migrationContext.UniqueKeyFn,
 	); err != nil {
 		return err
 	}
@@ -300,7 +302,7 @@ func (this *Applier) AttemptInstantDDL() error {
 // CreateGhostTable creates the ghost table on the applier host
 func (this *Applier) CreateGhostTable() error {
 	lines := []string{
-		"`id` char(24) NOT NULL,",
+		"`id` binary(12) NOT NULL,",
 		"`v` binary(12) NOT NULL,",
 		"`partnerID` binary(12) NOT NULL,",
 		"`creator` binary(12) NOT NULL,",
@@ -937,10 +939,12 @@ func (this *Applier) ApplyIterationInsertQuery() (chunkSize int64, rowsAffected 
 		sessionQuery = fmt.Sprintf("%s, %s", sessionQuery, this.generateSqlModeQuery())
 
 		if _, err := tx.Exec(sessionQuery); err != nil {
+			this.migrationContext.Log.Error("db error: %v", err)
 			return nil, err
 		}
 		result, err := tx.Exec(query, explodedArgs...)
 		if err != nil {
+			this.migrationContext.Log.Error("db error: %v", err)
 			return nil, err
 		}
 
@@ -975,6 +979,7 @@ func (this *Applier) ApplyIterationInsertQuery() (chunkSize int64, rowsAffected 
 		}
 
 		if err := tx.Commit(); err != nil {
+			this.migrationContext.Log.Error("db error: %v", err)
 			return nil, err
 		}
 		return result, nil
@@ -1577,6 +1582,9 @@ func (this *Applier) ApplyDMLEventQueries(dmlEvents [](*binlog.BinlogDMLEvent)) 
 			// each DML is either a single insert (delta +1), update (delta +0) or delete (delta -1).
 			// multiplying by the rows actually affected (either 0 or 1) will give an accurate row delta for this DML event
 			for i, rowsAffected := range mysqlRes.AllRowsAffected() {
+				if rowsAffected == 0 {
+					this.migrationContext.Log.Error("DML query updates nothing! query=%s args=%+v", multiQueryBuilder.String(), multiArgs)
+				}
 				totalDelta += buildResults[i].rowsDelta * rowsAffected
 			}
 			return nil
