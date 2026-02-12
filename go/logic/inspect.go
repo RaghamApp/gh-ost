@@ -164,6 +164,7 @@ func (this *Inspector) inspectOriginalAndGhostTables() (err error) {
 		}
 		if uniqueKeyIsValid {
 			this.migrationContext.UniqueKey = sharedUniqueKeys[i]
+			this.migrationContext.UniqueKeyFn = make([]string, sharedUniqueKeys[i].Columns.Len())
 			break
 		}
 	}
@@ -199,16 +200,33 @@ func (this *Inspector) inspectOriginalAndGhostTables() (err error) {
 			this.migrationContext.MappedSharedColumns.SetEnumToTextConversion(column.Name)
 			this.migrationContext.MappedSharedColumns.SetEnumValues(column.Name, column.EnumValues)
 		}
+		if column.Name == mappedColumn.Name && column.Type == sql.UnknownColumnType && mappedColumn.Type == sql.BinaryColumnType {
+			this.migrationContext.SharedColumns.SetUnHexConversion(column.Name)
+			this.migrationContext.MappedSharedColumns.SetUnHexConversion(column.Name)
+		}
 		if column.Name == mappedColumn.Name && column.Charset != mappedColumn.Charset {
 			this.migrationContext.SharedColumns.SetCharsetConversion(column.Name, column.Charset, mappedColumn.Charset)
 		}
 	}
 
-	for _, column := range this.migrationContext.UniqueKey.Columns.Columns() {
+	for i, column := range this.migrationContext.UniqueKey.Columns.Columns() {
 		if this.migrationContext.GhostTableVirtualColumns.GetColumn(column.Name) != nil {
 			// this is a virtual column
 			continue
 		}
+
+		// uniqueKeyFn := make([]string, 2)
+
+		ghostColumn := this.migrationContext.GhostTableColumns.GetColumn((column.Name))
+
+		if ghostColumn == nil {
+			continue
+		}
+
+		if column.Type == sql.UnknownColumnType && ghostColumn.Type == sql.BinaryColumnType {
+			this.migrationContext.UniqueKeyFn[i] = "UNHEX"
+		}
+
 		if this.migrationContext.MappedSharedColumns.HasTimezoneConversion(column.Name) {
 			return fmt.Errorf("No support at this time for converting a column from DATETIME to TIMESTAMP that is also part of the chosen unique key. Column: %s, key: %s", column.Name, this.migrationContext.UniqueKey.Name)
 		}

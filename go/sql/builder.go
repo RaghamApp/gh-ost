@@ -56,6 +56,8 @@ func buildColumnsPreparedValues(columns *ColumnList) []string {
 			token = fmt.Sprintf("convert_tz(?, '%s', '%s')", column.timezoneConversion.ToTimezone, "+00:00")
 		} else if column.enumToTextConversion {
 			token = fmt.Sprintf("ELT(?, %s)", column.EnumValues)
+		} else if column.unhexConversion {
+			token = "unhex(?)"
 		} else if column.Type == JSONColumnType {
 			token = "convert(? using utf8mb4)"
 		} else {
@@ -66,10 +68,37 @@ func buildColumnsPreparedValues(columns *ColumnList) []string {
 	return values
 }
 
-func buildPreparedValues(length int) []string {
+// used at NewDMLUpdateQueryBuilder
+func BuildSetPreparedClause(columns *ColumnList) (result string, err error) {
+	if columns.Len() == 0 {
+		return "", fmt.Errorf("Got 0 columns in BuildSetPreparedClause")
+	}
+	setTokens := []string{}
+	for _, column := range columns.Columns() {
+		var setToken string
+		if column.timezoneConversion != nil {
+			setToken = fmt.Sprintf("%s=convert_tz(?, '%s', '%s')", EscapeName(column.Name), column.timezoneConversion.ToTimezone, "+00:00")
+		} else if column.enumToTextConversion {
+			setToken = fmt.Sprintf("%s=ELT(?, %s)", EscapeName(column.Name), column.EnumValues)
+		} else if column.unhexConversion {
+			setToken = fmt.Sprintf("%s=UNHEX(?)", EscapeName(column.Name))
+		} else if column.Type == JSONColumnType {
+			setToken = fmt.Sprintf("%s=convert(? using utf8mb4)", EscapeName(column.Name))
+		} else {
+			setToken = fmt.Sprintf("%s=?", EscapeName(column.Name))
+		}
+		setTokens = append(setTokens, setToken)
+	}
+	return strings.Join(setTokens, ", "), nil
+}
+func buildPreparedValues(length int, fn []string) []string {
 	values := make([]string, length)
 	for i := 0; i < length; i++ {
-		values[i] = "?"
+		if fn[i] != "" {
+			values[i] = fmt.Sprintf("%s(?)", fn[i])
+		} else {
+			values[i] = "?"
+		}
 	}
 	return values
 }
@@ -112,8 +141,8 @@ func BuildEqualsComparison(columns []string, values []string) (result string, er
 	return result, nil
 }
 
-func BuildEqualsPreparedComparison(columns []string) (result string, err error) {
-	values := buildPreparedValues(len(columns))
+func BuildEqualsPreparedComparison(columns []string, fns []string) (result string, err error) {
+	values := buildPreparedValues(len(columns), fns)
 	return BuildEqualsComparison(columns, values)
 }
 
@@ -179,27 +208,6 @@ func (b *CheckpointInsertQueryBuilder) BuildQuery(uniqueKeyArgs []interface{}) (
 	return b.preparedStatement, convertedArgs, nil
 }
 
-func BuildSetPreparedClause(columns *ColumnList) (result string, err error) {
-	if columns.Len() == 0 {
-		return "", fmt.Errorf("Got 0 columns in BuildSetPreparedClause")
-	}
-	setTokens := []string{}
-	for _, column := range columns.Columns() {
-		var setToken string
-		if column.timezoneConversion != nil {
-			setToken = fmt.Sprintf("%s=convert_tz(?, '%s', '%s')", EscapeName(column.Name), column.timezoneConversion.ToTimezone, "+00:00")
-		} else if column.enumToTextConversion {
-			setToken = fmt.Sprintf("%s=ELT(?, %s)", EscapeName(column.Name), column.EnumValues)
-		} else if column.Type == JSONColumnType {
-			setToken = fmt.Sprintf("%s=convert(? using utf8mb4)", EscapeName(column.Name))
-		} else {
-			setToken = fmt.Sprintf("%s=?", EscapeName(column.Name))
-		}
-		setTokens = append(setTokens, setToken)
-	}
-	return strings.Join(setTokens, ", "), nil
-}
-
 func BuildRangeComparison(columns []string, values []string, args []interface{}, comparisonSign ValueComparisonSign) (result string, explodedArgs []interface{}, err error) {
 	if len(columns) == 0 {
 		return "", explodedArgs, fmt.Errorf("Got 0 columns in GetRangeComparison")
@@ -260,25 +268,30 @@ func BuildRangePreparedComparison(columns *ColumnList, args []interface{}, compa
 	return BuildRangeComparison(columns.Names(), values, args, comparisonSign)
 }
 
-func BuildRangeInsertQuery(databaseName, originalTableName, ghostTableName string, sharedColumns []string, mappedSharedColumns []string, uniqueKey string, uniqueKeyColumns *ColumnList, rangeStartValues, rangeEndValues []string, rangeStartArgs, rangeEndArgs []interface{}, includeRangeStartValues bool, transactionalTable bool, noWait bool) (result string, explodedArgs []interface{}, err error) {
-	if len(sharedColumns) == 0 {
+func BuildRangeInsertQuery(databaseName, originalTableName, ghostTableName string, sharedColumns *ColumnList, mappedSharedColumns *ColumnList, uniqueKey string, uniqueKeyColumns *ColumnList, rangeStartValues, rangeEndValues []string, rangeStartArgs, rangeEndArgs []interface{}, includeRangeStartValues bool, transactionalTable bool, noWait bool) (result string, explodedArgs []interface{}, err error) {
+	mappedSharedColumnNames := mappedSharedColumns.Names()
+
+	if sharedColumns.Len() == 0 {
 		return "", explodedArgs, fmt.Errorf("Got 0 shared columns in BuildRangeInsertQuery")
 	}
 	databaseName = EscapeName(databaseName)
 	originalTableName = EscapeName(originalTableName)
 	ghostTableName = EscapeName(ghostTableName)
 
-	mappedSharedColumns = duplicateNames(mappedSharedColumns)
-	for i := range mappedSharedColumns {
-		mappedSharedColumns[i] = EscapeName(mappedSharedColumns[i])
-	}
-	mappedSharedColumnsListing := strings.Join(mappedSharedColumns, ", ")
+	mappedSharedColumnNames = duplicateNames(mappedSharedColumnNames)
 
-	sharedColumns = duplicateNames(sharedColumns)
-	for i := range sharedColumns {
-		sharedColumns[i] = EscapeName(sharedColumns[i])
+	for i, c := range mappedSharedColumns.columns {
+		mappedSharedColumnNames[i] = EscapeName(c.Name)
 	}
-	sharedColumnsListing := strings.Join(sharedColumns, ", ")
+	mappedSharedColumnsListing := strings.Join(mappedSharedColumnNames, ", ")
+
+	sharedColumnNames := sharedColumns.Names()
+
+	sharedColumnNames = duplicateNames(sharedColumnNames)
+	for i, c := range sharedColumns.columns {
+		sharedColumnNames[i] = c.WrapInMapExpression(EscapeName(c.Name))
+	}
+	sharedColumnsListing := strings.Join(sharedColumnNames, ", ")
 
 	uniqueKey = EscapeName(uniqueKey)
 	var minRangeComparisonSign ValueComparisonSign = GreaterThanComparisonSign
@@ -323,7 +336,7 @@ func BuildRangeInsertQuery(databaseName, originalTableName, ghostTableName strin
 	return result, explodedArgs, nil
 }
 
-func BuildRangeInsertPreparedQuery(databaseName, originalTableName, ghostTableName string, sharedColumns []string, mappedSharedColumns []string, uniqueKey string, uniqueKeyColumns *ColumnList, rangeStartArgs, rangeEndArgs []interface{}, includeRangeStartValues bool, transactionalTable bool, noWait bool) (result string, explodedArgs []interface{}, err error) {
+func BuildRangeInsertPreparedQuery(databaseName, originalTableName, ghostTableName string, sharedColumns *ColumnList, mappedSharedColumns *ColumnList, uniqueKey string, uniqueKeyColumns *ColumnList, rangeStartArgs, rangeEndArgs []interface{}, includeRangeStartValues bool, transactionalTable bool, noWait bool) (result string, explodedArgs []interface{}, err error) {
 	rangeStartValues := buildColumnsPreparedValues(uniqueKeyColumns)
 	rangeEndValues := buildColumnsPreparedValues(uniqueKeyColumns)
 	return BuildRangeInsertQuery(databaseName, originalTableName, ghostTableName, sharedColumns, mappedSharedColumns, uniqueKey, uniqueKeyColumns, rangeStartValues, rangeEndValues, rangeStartArgs, rangeEndArgs, includeRangeStartValues, transactionalTable, noWait)
@@ -493,13 +506,13 @@ type DMLDeleteQueryBuilder struct {
 // It prepares the DELETE query statement.
 // Returns an error if no unique key columns are given
 // or the prepared statement cannot be built.
-func NewDMLDeleteQueryBuilder(databaseName, tableName string, tableColumns, uniqueKeyColumns *ColumnList) (*DMLDeleteQueryBuilder, error) {
+func NewDMLDeleteQueryBuilder(databaseName, tableName string, tableColumns, uniqueKeyColumns *ColumnList, uniqueKeyFn []string) (*DMLDeleteQueryBuilder, error) {
 	if uniqueKeyColumns.Len() == 0 {
 		return nil, fmt.Errorf("no unique key columns found in NewDMLDeleteQueryBuilder")
 	}
 	databaseName = EscapeName(databaseName)
 	tableName = EscapeName(tableName)
-	equalsComparison, err := BuildEqualsPreparedComparison(uniqueKeyColumns.Names())
+	equalsComparison, err := BuildEqualsPreparedComparison(uniqueKeyColumns.Names(), uniqueKeyFn)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +625,7 @@ type DMLUpdateQueryBuilder struct {
 // It prepares the UPDATE query statement.
 // Returns an error if no shared columns are given, the shared columns are not a subset of the table columns,
 // no unique key columns are given or the prepared statement cannot be built.
-func NewDMLUpdateQueryBuilder(databaseName, tableName string, tableColumns, sharedColumns, mappedSharedColumns, uniqueKeyColumns *ColumnList) (*DMLUpdateQueryBuilder, error) {
+func NewDMLUpdateQueryBuilder(databaseName, tableName string, tableColumns, sharedColumns, mappedSharedColumns, uniqueKeyColumns *ColumnList, uniqueKeyFn []string) (*DMLUpdateQueryBuilder, error) {
 	if !sharedColumns.IsSubsetOf(tableColumns) {
 		return nil, fmt.Errorf("shared columns is not a subset of table columns in NewDMLUpdateQueryBuilder")
 	}
@@ -635,7 +648,7 @@ func NewDMLUpdateQueryBuilder(databaseName, tableName string, tableColumns, shar
 		return nil, err
 	}
 
-	equalsComparison, err := BuildEqualsPreparedComparison(uniqueKeyColumns.Names())
+	equalsComparison, err := BuildEqualsPreparedComparison(uniqueKeyColumns.Names(), uniqueKeyFn)
 	if err != nil {
 		return nil, err
 	}
